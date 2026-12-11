@@ -3,6 +3,7 @@ import json
 import os
 import sys
 from dataclasses import dataclass
+# защита
 
 
 Number = int | float
