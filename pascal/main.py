@@ -13,6 +13,7 @@ class TokenType:
 
     BEGIN = "BEGIN"
     END = "END"
+    PRINT = "PRINT"
     ID = "ID"
     NUMBER = "NUMBER"
     OPERATOR = "OPERATOR"
@@ -27,9 +28,11 @@ class TokenType:
 KEYWORDS = {
     "BEGIN": TokenType.BEGIN,
     "END": TokenType.END,
+    "MOD": TokenType.OPERATOR,
+    "PRINT": TokenType.PRINT
 }
 
-OPERATORS = {"+", "-", "*", "/"}
+OPERATORS = {"+", "-", "*", "/", "mod"}
 SINGLE_CHAR_TOKENS = {
     ";": TokenType.SEMI,
     "(": TokenType.LPAREN,
@@ -242,7 +245,13 @@ class BinaryOperation:
     token: Token
 
 
-Expression = NumberLiteral | Variable | UnaryOperation | BinaryOperation
+class PrintStatement:
+    def __init__(self, expression, token):
+        self.expression = expression
+        self.token = token
+
+
+Expression = NumberLiteral | Variable | UnaryOperation | BinaryOperation | PrintStatement
 
 
 @dataclass
@@ -341,6 +350,9 @@ class Parser:
         if self._check(TokenType.BEGIN):
             return self._parse_complex_statement()
 
+        if self._check(TokenType.PRINT):
+            return self._parse_print()
+
         if self._check(TokenType.ID):
             return self._parse_assignment()
 
@@ -361,6 +373,12 @@ class Parser:
         expression = self._parse_expr()
         return Assignment(target, expression)
 
+    def _parse_print(self):
+        token = self._advance()
+        self._expect(TokenType.PRINT)
+        expression = self._parse_expr()
+        return PrintStatement(expression, token)
+
     def _parse_expr(self) -> Expression:
         expression = self._parse_term()
 
@@ -374,7 +392,7 @@ class Parser:
     def _parse_term(self) -> Expression:
         expression = self._parse_factor()
 
-        while self._check(TokenType.OPERATOR) and self.current.value in ("*", "/"):
+        while self._check(TokenType.OPERATOR) and self.current.value in ("*", "/", "mod"):
             operator = self._advance()
             right = self._parse_factor()
             expression = BinaryOperation(expression, operator.value, right, operator)
@@ -491,12 +509,25 @@ class Interpreter:
             left = self._evaluate(expression.left)
             right = self._evaluate(expression.right)
 
+            if isinstance(expression, PrintStatement):
+                value = self._evaluate(expression)
+                print(value)
+
             if expression.operator == "+":
                 return left + right
             if expression.operator == "-":
                 return left - right
             if expression.operator == "*":
                 return left * right
+            if expression.operator == "mod":
+                if right == 0:
+                    raise RuntimeError(
+                        self.environment.filename,
+                        expression.token.line,
+                        expression.token.column,
+                        "division by zero",
+                    )
+                return left % right
 
             if right == 0:
                 raise RuntimeError(
