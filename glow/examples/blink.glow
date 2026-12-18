@@ -1,0 +1,10 @@
+// Три раза мигнуть красным.
+leds 8;
+set all color #FF0000;
+set all brightness 50%;
+repeat 3 {
+  on all;
+  wait 500ms;
+  off all;
+  wait 500ms;
+}
