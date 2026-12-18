@@ -1,0 +1,14 @@
+leds 8;
+
+repeat 10 {
+  set 0 color #FF0000; on 0; wait 100ms; off 0;
+  set 1 color #0000FF; on 1; wait 100ms; off 1;
+  set 2 color #00FF00; on 2; wait 100ms; off 2;
+  set 3 color #FFFF00; on 3; wait 100ms; off 3;
+  set 4 color #800080; on 4; wait 100ms; off 4;
+  set 5 color #FFA500; on 5; wait 100ms; off 5;
+  set 6 color #FFFFFF; on 6; wait 100ms; off 6;
+  set 7 color #FF0000; on 7; wait 100ms; off 7;
+
+  wait 2s;
+}
