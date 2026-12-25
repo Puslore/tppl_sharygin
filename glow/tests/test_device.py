@@ -52,6 +52,7 @@ def test_execute_device_sends_frames_and_real_waits():
     assert transport.frames == [
         "F" + "000000" * 8,
         "F" + "000000" * 8,
+        "F" + "000000" * 8,
         "F" + "800000" * 3 + "000000" * 5,
         "F" + "800000" * 2 + "000000" * 6,
     ]
@@ -76,6 +77,7 @@ def test_execute_device_one_frame_per_all_and_repeats():
 
     assert transport.frames == [
         "F" + "000000" * 8,
+        "F" + "000000" * 8,
         "F" + "00FF00" + "000000" * 7,
         "F" + "000000" * 8,
         "F" + "00FF00" + "000000" * 7,
@@ -85,14 +87,14 @@ def test_execute_device_one_frame_per_all_and_repeats():
     assert elapsed == 20
 
 
-def test_execute_device_repeat_zero_sends_nothing():
+def test_execute_device_repeat_zero_sends_only_initial_frame():
     transport = FakeTransport()
     sleeps = []
     program = device_program("leds 2; repeat 0 { set all color #FFFFFF; wait 5s; }")
 
     elapsed = execute_device(program, transport, sleep_func=sleeps.append)
 
-    assert transport.frames == []
+    assert transport.frames == ["F" + "000000" * 8]
     assert sleeps == []
     assert elapsed == 0
 
@@ -111,7 +113,7 @@ def test_execute_device_rejects_more_than_eight_leds():
     assert transport.frames == []
 
 
-def test_execute_device_wraps_transport_error_with_source_position():
+def test_execute_device_wraps_initial_frame_error_with_leds_position():
     program = device_program("leds 1;\nset 0 color #FF0000;\non 0;\n")
     transport = FakeTransport([DeviceError("устройство отклонило кадр (ERR)")])
 
@@ -119,9 +121,22 @@ def test_execute_device_wraps_transport_error_with_source_position():
         execute_device(program, transport, sleep_func=lambda _: None)
 
     assert str(exc_info.value) == (
-        "Строка 2, столбец 1: ошибка устройства: устройство отклонило кадр (ERR)"
+        "Строка 1, столбец 6: ошибка устройства: устройство отклонило кадр (ERR)"
     )
     assert len(transport.frames) == 1
+
+
+def test_execute_device_wraps_transport_error_with_source_position():
+    program = device_program("leds 1;\nset 0 color #FF0000;\non 0;\n")
+    transport = FakeTransport([None, DeviceError("устройство отклонило кадр (ERR)")])
+
+    with pytest.raises(GlowError) as exc_info:
+        execute_device(program, transport, sleep_func=lambda _: None)
+
+    assert str(exc_info.value) == (
+        "Строка 2, столбец 1: ошибка устройства: устройство отклонило кадр (ERR)"
+    )
+    assert len(transport.frames) == 2
 
 
 def test_ensure_device_led_count_accepts_eight():
@@ -214,7 +229,7 @@ def test_serial_transport_sends_frame_skips_ready_and_reads_ok(pty_port):
 
 def test_serial_transport_handles_ok_then_err_and_unexpected(pty_port):
     factory, master_fd, _masters, threads = pty_port
-    transport = factory()
+    transport = factory(timeout=0.05)
     received = []
     frame = "F" + "000000" * 8
 
@@ -235,9 +250,112 @@ def test_serial_transport_handles_ok_then_err_and_unexpected(pty_port):
     assert len(received) == 3
 
 
-def test_serial_transport_decodes_invalid_utf8_as_unexpected(pty_port):
+def test_serial_transport_discards_garbage_before_ready(pty_port):
     factory, master_fd, _masters, threads = pty_port
     transport = factory()
+    received = []
+    frame = "F" + "FF0000" * 8
+    greeting = b"\xff\x00boot log\r\nold junk without newline R x RREADY\r\n"
+
+    thread = _start_responder(
+        master_fd,
+        [b"OK\n"],
+        received,
+        greeting=greeting,
+    )
+    threads.append(thread)
+
+    with transport:
+        transport.send_frame(frame)
+
+    assert received == [(frame + "\n").encode("ascii")]
+
+
+def test_serial_transport_discards_garbage_without_ready(pty_port):
+    factory, master_fd, _masters, threads = pty_port
+    transport = factory(timeout=0.05)
+    received = []
+    frame = "F" + "000000" * 8
+
+    thread = _start_responder(
+        master_fd,
+        [b"OK\n"],
+        received,
+        greeting=b"boot garbage without newline",
+    )
+    threads.append(thread)
+
+    with transport:
+        transport.send_frame(frame)
+
+    assert received == [(frame + "\n").encode("ascii")]
+
+
+def test_serial_transport_ready_without_newline_and_extra_ready(pty_port):
+    factory, master_fd, _masters, threads = pty_port
+    transport = factory()
+    received = []
+    frame = "F" + "123456" * 8
+
+    thread = _start_responder(
+        master_fd,
+        [b"OK\n"],
+        received,
+        greeting=b"READY\nREADY\n",
+    )
+    threads.append(thread)
+
+    with transport:
+        transport.send_frame(frame)
+
+    assert received == [(frame + "\n").encode("ascii")]
+
+
+def test_serial_transport_ready_without_any_tail(pty_port):
+    factory, master_fd, _masters, threads = pty_port
+    transport = factory()
+    received = []
+    frame = "F" + "654321" * 8
+
+    thread = _start_responder(
+        master_fd,
+        [b"OK\n"],
+        received,
+        greeting=b"READY",
+    )
+    threads.append(thread)
+
+    with transport:
+        transport.send_frame(frame)
+
+    assert received == [(frame + "\n").encode("ascii")]
+
+
+def test_serial_transport_synchronize_closed_and_flush_error(pty_port, monkeypatch):
+    factory, _master_fd, _masters, _threads = pty_port
+    transport = factory(timeout=0.05)
+
+    with transport:
+        real_fd = transport._fd
+        assert real_fd is not None
+        transport._fd = None
+        with pytest.raises(DeviceError, match="закрыт"):
+            transport._synchronize()
+        transport._fd = real_fd
+
+        monkeypatch.setattr(transport, "_read_byte", lambda _deadline: None)
+        monkeypatch.setattr(
+            glow.termios,
+            "tcflush",
+            lambda *_args: (_ for _ in ()).throw(glow.termios.error("flush")),
+        )
+        transport._synchronize()
+        assert transport._synchronized is True
+
+
+def test_serial_transport_decodes_invalid_utf8_as_unexpected(pty_port):
+    factory, master_fd, _masters, threads = pty_port
+    transport = factory(timeout=0.05)
     received = []
 
     thread = _start_responder(master_fd, [b"\xff\n"], received)
@@ -283,7 +401,7 @@ def test_serial_transport_rejects_non_posix(monkeypatch):
 
 def test_serial_transport_write_error_and_zero_write(pty_port, monkeypatch):
     factory, _master_fd, _masters, _threads = pty_port
-    transport = factory()
+    transport = factory(timeout=0.05)
 
     with transport:
         monkeypatch.setattr(

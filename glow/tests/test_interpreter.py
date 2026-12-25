@@ -15,6 +15,13 @@ def run(source):
     return simulate(prepare_program(source))
 
 
+def initial_lines(count):
+    return [
+        f"0ms: LED {index} off, color #000000, brightness 100%"
+        for index in range(count)
+    ]
+
+
 def test_task_example_trace_and_total_time():
     source = (
         "leds 1;\n"
@@ -25,7 +32,7 @@ def test_task_example_trace_and_total_time():
     )
     result = run(source)
 
-    assert result.trace == [
+    assert result.trace == initial_lines(1) + [
         "0ms: LED 0 off, color #FF0000, brightness 100%",
         "0ms: LED 0 on, color #FF0000, brightness 100%",
         "500ms: LED 0 off, color #FF0000, brightness 100%",
@@ -45,7 +52,7 @@ def test_set_does_not_turn_on_and_off_preserves_color_and_brightness():
     )
     result = run(source)
 
-    assert result.trace == [
+    assert result.trace == initial_lines(1) + [
         "0ms: LED 0 off, color #123456, brightness 100%",
         "0ms: LED 0 off, color #123456, brightness 40%",
         "0ms: LED 0 on, color #123456, brightness 40%",
@@ -57,7 +64,7 @@ def test_set_does_not_turn_on_and_off_preserves_color_and_brightness():
 
 def test_initial_state_is_off_black_and_brightness_100():
     result = run("leds 2;")
-    assert result.trace == []
+    assert result.trace == initial_lines(2)
     assert result.elapsed_ms == 0
     assert result.states == (LedState(), LedState())
 
@@ -71,7 +78,7 @@ def test_all_changes_every_led_at_one_moment_in_index_order():
         "off all;\n"
     )
 
-    assert result.trace == [
+    assert result.trace == initial_lines(3) + [
         "0ms: LED 0 off, color #00AAFF, brightness 100%",
         "0ms: LED 1 off, color #00AAFF, brightness 100%",
         "0ms: LED 2 off, color #00AAFF, brightness 100%",
@@ -94,7 +101,7 @@ def test_repeat_zero_does_not_execute_body():
         "repeat 0 { set 0 color #FFFFFF; on 0; wait 5s; }\n"
         "wait 1ms;\n"
     )
-    assert result.trace == []
+    assert result.trace == initial_lines(1)
     assert result.elapsed_ms == 1
     assert result.states == (LedState(),)
 
@@ -116,7 +123,8 @@ def test_nested_repeats_and_time_accumulation():
     )
 
     assert result.elapsed_ms == 2 * (300 + 2 * (1000 + 0))
-    assert len(result.trace) == 2 * (2 + 2 * 2)
+    assert len(result.trace) == 2 + 2 * (2 + 2 * 2)
+    assert result.trace[:2] == initial_lines(2)
     assert result.trace[-4:] == [
         "2600ms: LED 1 on, color #000000, brightness 100%",
         "3600ms: LED 1 off, color #000000, brightness 100%",
@@ -129,7 +137,9 @@ def test_leds_more_than_eight_supported_in_simulation():
     result = run("leds 10; on 9;")
     assert len(result.states) == 10
     assert result.states[9].enabled is True
-    assert result.trace == ["0ms: LED 9 on, color #000000, brightness 100%"]
+    assert result.trace == initial_lines(10) + [
+        "0ms: LED 9 on, color #000000, brightness 100%"
+    ]
 
 
 def test_format_state_line():
@@ -139,13 +149,14 @@ def test_format_state_line():
     )
 
 
-def test_effective_component_rounds_half_up():
+def test_effective_component_rounds_up():
     assert effective_component(255, 100) == 255
     assert effective_component(255, 50) == 128
     assert effective_component(1, 50) == 1
-    assert effective_component(1, 49) == 0
+    assert effective_component(1, 49) == 1
     assert effective_component(255, 0) == 0
-    assert effective_component(255, 33) == 84
+    assert effective_component(255, 33) == 85
+    assert effective_component(255, 31) == 80
 
 
 def test_effective_color_depends_on_enabled_flag():

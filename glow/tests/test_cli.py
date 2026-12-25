@@ -17,6 +17,7 @@ VALID_SOURCE = (
     "off 0;\n"
 )
 VALID_TRACE = (
+    "0ms: LED 0 off, color #000000, brightness 100%\n"
     "0ms: LED 0 off, color #FF0000, brightness 100%\n"
     "0ms: LED 0 on, color #FF0000, brightness 100%\n"
     "500ms: LED 0 off, color #FF0000, brightness 100%\n"
@@ -51,20 +52,25 @@ def test_cli_simulation_success_with_custom_stdout(tmp_path):
     assert output.getvalue() == VALID_TRACE
 
 
-def test_cli_simulation_without_trace_prints_only_time(tmp_path, capsys):
+def test_cli_simulation_without_commands_prints_initial_state_and_time(tmp_path, capsys):
     path = write_program(tmp_path, "leds 2;\nrepeat 0 { on 0; }\n")
 
     code = main([str(path)])
 
     captured = capsys.readouterr()
     assert code == 0
-    assert captured.out == "Время завершения программы: 0 ms\n"
+    assert captured.out == (
+        "0ms: LED 0 off, color #000000, brightness 100%\n"
+        "0ms: LED 1 off, color #000000, brightness 100%\n"
+        "Время завершения программы: 0 ms\n"
+    )
     assert captured.err == ""
 
 
 class FakeSerialTransport:
     instances = []
     error_on_send = None
+    error_after = 0
 
     def __init__(self, port, *, baudrate, timeout):
         self.port = port
@@ -82,7 +88,7 @@ class FakeSerialTransport:
 
     def send_frame(self, frame):
         self.frames.append(frame)
-        if self.error_on_send is not None:
+        if self.error_on_send is not None and len(self.frames) > self.error_after:
             raise self.error_on_send
 
 
@@ -90,6 +96,7 @@ class FakeSerialTransport:
 def fake_serial(monkeypatch):
     FakeSerialTransport.instances = []
     FakeSerialTransport.error_on_send = None
+    FakeSerialTransport.error_after = 0
     monkeypatch.setattr(glow, "SerialFrameTransport", FakeSerialTransport)
     return FakeSerialTransport
 
@@ -100,7 +107,7 @@ def test_cli_device_success_and_options(tmp_path, capsys, fake_serial):
     code = main(
         [
             str(path),
-            "--device",
+            "--port",
             "/dev/fake",
             "--baud",
             "9600",
@@ -121,6 +128,7 @@ def test_cli_device_success_and_options(tmp_path, capsys, fake_serial):
         2.5,
     )
     assert transport.frames == [
+        "F" + "000000" * 8,
         "F" + "000000" * 8,
         "F" + "FF0000" * 2 + "000000" * 6,
     ]
@@ -145,6 +153,7 @@ def test_cli_device_rejects_more_than_eight_before_opening(tmp_path, capsys, fak
 def test_cli_device_wraps_err_and_closes_transport(tmp_path, capsys, fake_serial):
     path = write_program(tmp_path, "leds 1;\nrepeat 0 { on 0; }\non 0;\n")
     fake_serial.error_on_send = DeviceError("устройство отклонило кадр (ERR)")
+    fake_serial.error_after = 1
 
     code = main([str(path), "--device", "/dev/fake"])
 

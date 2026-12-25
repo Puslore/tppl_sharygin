@@ -20,10 +20,11 @@ except ImportError:  # pragma: no cover - зависит от платформы
     tty = None  # type: ignore[assignment]
 
 
-MAX_WAIT_MS = 3_600_000
+MAX_WAIT_MS = 60_000
 DEVICE_LED_COUNT = 8
 DEFAULT_BAUDRATE = 115200
-DEFAULT_TIMEOUT = 1.0
+DEFAULT_TIMEOUT = 2.5
+STARTUP_DELAY = 0.2
 HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
 
@@ -690,13 +691,15 @@ def simulate(program: Program) -> SimulationResult:
             trace.append(format_state_line(time_ms, index, states[index]))
 
     interpreter = Interpreter(program, on_change=on_change)
+    for index, led in enumerate(interpreter.states):
+        trace.append(format_state_line(0, index, led))
     elapsed_ms = interpreter.run()
     return SimulationResult(trace, elapsed_ms, tuple(interpreter.states))
 
 
 def effective_component(component: int, brightness: int) -> int:
-    """Округляет компоненту цвета с учётом яркости (полувверх)."""
-    return (component * brightness + 50) // 100
+    """Округляет компоненту цвета с учётом яркости вверх."""
+    return (component * brightness + 99) // 100
 
 
 def effective_color(led: LedState) -> tuple[int, int, int]:
@@ -772,6 +775,8 @@ class SerialFrameTransport:
         self._timeout = timeout
         self._fd: int | None = None
         self._original_attrs: list | None = None
+        self._buffer = bytearray()
+        self._synchronized = False
 
         try:
             fd = os.open(port, os.O_RDWR | os.O_NOCTTY)
@@ -783,6 +788,9 @@ class SerialFrameTransport:
             original_attrs = termios.tcgetattr(fd)
             tty.setraw(fd)
             attrs = termios.tcgetattr(fd)
+            attrs[2] |= termios.CLOCAL | termios.CREAD
+            attrs[2] &= ~getattr(termios, "CRTSCTS", 0)
+            attrs[0] &= ~(termios.IXON | termios.IXOFF)
             attrs[4] = speed
             attrs[5] = speed
             termios.tcsetattr(fd, termios.TCSANOW, attrs)
@@ -815,37 +823,90 @@ class SerialFrameTransport:
         except OSError:
             pass
 
-    def _read_line(self) -> str:
-        if self._fd is None:
+    def _read_byte(self, deadline: float) -> bytes | None:
+        fd = self._fd
+        if fd is None:
             raise DeviceError("порт устройства закрыт")
+
+        if self._buffer:
+            byte = bytes(self._buffer[:1])
+            del self._buffer[:1]
+            return byte
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+
+        try:
+            ready, _, _ = select.select([fd], [], [], remaining)
+        except (OSError, ValueError) as error:
+            detail = getattr(error, "strerror", None) or str(error)
+            raise DeviceError(f"ошибка чтения из устройства: {detail}") from error
+
+        if not ready:
+            return None
+
+        try:
+            chunk = os.read(fd, 1)
+        except OSError as error:
+            detail = error.strerror or str(error)
+            raise DeviceError(f"ошибка чтения из устройства: {detail}") from error
+
+        if not chunk:
+            raise DeviceError("устройство закрыло соединение")
+        return chunk
+
+    def _consume_ready_tail(self) -> None:
+        deadline = time.monotonic() + 0.05
+        while True:
+            byte = self._read_byte(deadline)
+            if byte is None:
+                return
+            if byte in (b"\r", b"\n"):
+                continue
+            self._buffer[0:0] = byte
+            return
+
+    def _synchronize(self) -> None:
+        fd = self._fd
+        if fd is None:
+            raise DeviceError("порт устройства закрыт")
+
+        deadline = time.monotonic() + self._timeout
+        marker = b"READY"
+        matched = 0
+
+        while True:
+            byte = self._read_byte(deadline)
+            if byte is None:
+                try:
+                    termios.tcflush(fd, termios.TCIFLUSH)
+                except (OSError, termios.error):
+                    pass
+                self._synchronized = True
+                return
+
+            if byte == marker[matched : matched + 1]:
+                matched += 1
+                if matched == len(marker):
+                    self._consume_ready_tail()
+                    self._synchronized = True
+                    return
+            elif byte == b"R":
+                matched = 1
+            else:
+                matched = 0
+
+    def _read_line(self) -> str:
         deadline = time.monotonic() + self._timeout
         data = bytearray()
 
         while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            chunk = self._read_byte(deadline)
+            if chunk is None:
                 raise DeviceError(
                     f"устройство не ответило за {self._timeout:g} с"
                 )
-            try:
-                ready, _, _ = select.select([self._fd], [], [], remaining)
-            except (OSError, ValueError) as error:
-                detail = getattr(error, "strerror", None) or str(error)
-                raise DeviceError(f"ошибка чтения из устройства: {detail}") from error
-
-            if not ready:
-                raise DeviceError(
-                    f"устройство не ответило за {self._timeout:g} с"
-                )
-
-            try:
-                chunk = os.read(self._fd, 1)
-            except OSError as error:
-                detail = error.strerror or str(error)
-                raise DeviceError(f"ошибка чтения из устройства: {detail}") from error
-
-            if not chunk:
-                raise DeviceError("устройство закрыло соединение")
             data.extend(chunk)
             if chunk == b"\n":
                 break
@@ -856,6 +917,10 @@ class SerialFrameTransport:
         """Отправляет кадр, пропускает приветствие READY и ждёт OK/ERR."""
         if self._fd is None:
             raise DeviceError("порт устройства закрыт")
+
+        if not self._synchronized:
+            time.sleep(STARTUP_DELAY)
+            self._synchronize()
 
         payload = (frame + "\n").encode("ascii")
         view = memoryview(payload)
@@ -889,26 +954,34 @@ def execute_device(
     """Исполняет программу на устройстве с реальными задержками."""
     ensure_device_led_count(program)
 
-    def on_change(
-        statement: Statement,
-        _time_ms: int,
-        states: tuple[LedState, ...],
-        _indices: tuple[int, ...],
-    ) -> None:
+    def send_states(states: tuple[LedState, ...], line: int, column: int) -> None:
         frame = render_frame(states)
         try:
             transport.send_frame(frame)
         except DeviceError as error:
             raise GlowError(
                 f"ошибка устройства: {error}",
-                statement.line,
-                statement.column,
+                line,
+                column,
             ) from error
+
+    def on_change(
+        statement: Statement,
+        _time_ms: int,
+        states: tuple[LedState, ...],
+        _indices: tuple[int, ...],
+    ) -> None:
+        send_states(states, statement.line, statement.column)
 
     def on_wait(duration_ms: int) -> None:
         sleep_func(duration_ms / 1000)
 
     interpreter = Interpreter(program, on_change=on_change, on_wait=on_wait)
+    send_states(
+        tuple(interpreter.states),
+        program.led_count_line,
+        program.led_count_column,
+    )
     return interpreter.run()
 
 
@@ -952,6 +1025,8 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("program", help="путь к файлу с исходным кодом программы")
     parser.add_argument(
         "--device",
+        "--port",
+        dest="device",
         metavar="PORT",
         help="последовательный порт устройства (без флага — режим симуляции)",
     )

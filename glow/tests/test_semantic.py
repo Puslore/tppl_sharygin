@@ -52,7 +52,6 @@ def test_valid_boundary_values():
         "wait 0ms;\n"
         f"wait {MAX_WAIT_MS}ms;\n"
         f"wait {MAX_WAIT_MS // 1000}s;\n"
-        "wait 3600s;\n"
     )
 
 
